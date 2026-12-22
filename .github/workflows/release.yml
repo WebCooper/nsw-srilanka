@@ -39,6 +39,12 @@ name: Release - Build and Publish Images
 #   the run fails before anything is built or pushed. To retry a release,
 #   re-run the failed run or dispatch on the tag.
 #
+# Unit test report:
+#   The unit tests run in the Unit Test Report job (unit-test-report.yml) and its
+#   HTML report is attached to the GitHub Release as unit-test-report-X.Y.Z.zip.
+#   The release does not wait for it and does not fail if it fails or its
+#   artifact is missing; the report lists any failing test.
+#
 # Older lines:
 #   A patch to an older line (1.2.1 after 1.3.0) is tagged 1.2.1 and 1.2 only.
 #   The major version tag, `latest` and GitHub's latest release stay with the
@@ -613,12 +619,30 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # STAGE 3: Create the GitHub Release entry and attach release-digests.json.
+  # Unit tests and the HTML report attached to the release (artifact
+  # `unit-test-report`). Runs alongside the image jobs.
+  # ---------------------------------------------------------------------------
+  unit-test-report:
+    name: Unit Test Report
+    uses: ./.github/workflows/unit-test-report.yml
+    permissions:
+      contents: read
+
+  # ---------------------------------------------------------------------------
+  # STAGE 3: Create the GitHub Release entry and attach release-digests.json
+  # and the unit test report.
   # ---------------------------------------------------------------------------
   create-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [release-notes, collate-digests, publish-chart]
+    needs: [release-notes, collate-digests, publish-chart, unit-test-report]
+    # The release must not wait on, or fail with, the unit test report. Without
+    # this condition a failed or skipped report job would skip the release.
+    if: >-
+      ${{ !cancelled()
+      && needs.release-notes.result == 'success'
+      && needs.collate-digests.result == 'success'
+      && needs.publish-chart.result == 'success' }}
     permissions:
       contents: write   # required to create a GitHub Release
     steps:
@@ -638,6 +662,24 @@ jobs:
         with:
           name: release-notes
           path: .
+
+      - name: Download unit test report
+        continue-on-error: true   # the release does not depend on the report
+        uses: actions/download-artifact@v8
+        with:
+          name: unit-test-report
+          path: unit-test-report
+
+      # The report links to go/coverage.html, so the whole folder is zipped.
+      - name: Zip unit test report
+        env:
+          VERSION: ${{ needs.collate-digests.outputs.version }}
+        run: |
+          if [ -d unit-test-report ]; then
+            (cd unit-test-report && zip -qr "../unit-test-report-${VERSION}.zip" .)
+          else
+            echo "No unit test report artifact; releasing without it."
+          fi
 
       - name: Create git tag (workflow_dispatch only)
         if: github.event_name == 'workflow_dispatch'
@@ -728,4 +770,7 @@ jobs:
           prerelease: ${{ needs.collate-digests.outputs.is_prerelease == 'true' }}
           # Attach the digest manifest so gitops.yaml can fetch it directly
           # from the release assets without needing to rebuild or re-tag anything.
-          files: release-digests.json
+          # The unit test report zip is attached when the report job produced one.
+          files: |
+            release-digests.json
+            unit-test-report-*.zip
